@@ -1,0 +1,669 @@
+# .github/workflows/SideStore-V3-PR15.yml
+# Avvio manuale nel repository privato. Usa minuti macOS del piano GitHub.
+# Prova indipendente della PR 15, non approvata dal progetto SideStore.
+# https://github.com/SideStore/SideSign/pull/15
+# Restano la diagnostica e i test della V2. La PR 13 è esclusa.
+# Il workflow non esegue il login. Non aggiungere credenziali, certificati o pairing.
+name: SideStore V3 PR15
+"on":
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: sidestore-v3-pr15
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: LiveContainer 3.8.16 con SideStore +pr15v3
+    runs-on: xcode-27
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      GIT_TERMINAL_PROMPT: "0"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      LC_REF: "8db91242de6e8aba139bbb97dcd897dc7ea6294b"
+      SS_REF: "6c257acf15ef95a47759aaf4ff73819d5305d03a"
+      SIGN_BASE: "752d1ef602aa792a432ffa1e71646dc1ecf7363c"
+      SIGN_FIX: "963bb456041407535948aed989185cce8c129073"
+      DYLIB_SHA256: "6d23f6a2fc4d8442f87caa1161aebe6ecaafd0e8c41ce205da007efb04fc82c7"
+    steps:
+      - name: Controlla Xcode e scarica le revisioni esatte
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild -version | grep -Eq '^Xcode 27\.2([. ]|$)'
+          checkout_source() {
+            local project="$1" rev="$2" dir="$3"
+            git init -q "$dir"
+            git -C "$dir" remote add origin "https://github.com/$project.git"
+            git -C "$dir" fetch --no-tags --depth=1 origin "$rev"
+            git -C "$dir" checkout --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
+            git -C "$dir" submodule update --init --recursive
+          }
+          checkout_source LiveContainer/SideStore "$SS_REF" ss
+          checkout_source LiveContainer/LiveContainer "$LC_REF" lc
+          test "$(git -C ss/Dependencies/SideSign rev-parse HEAD)" = "$SIGN_BASE"
+          test "$(git -C lc/litehook rev-parse HEAD)" = a7e9f599d7f0b3d77008ad62bf10cb10dab6eca9
+          test "$(git -C lc hash-object .github/build_github.sh)" = dfa913d8b8343cfaba6e6940c1e2667f2d1ffb49
+
+      - name: Applica la diagnosi alla schermata e alla cache di SideStore
+        working-directory: ss
+        run: |
+          set -euo pipefail
+          test "$(git -C Dependencies/SideSign rev-parse HEAD)" = "$SIGN_BASE"
+          git -C Dependencies/SideSign diff --exit-code HEAD
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, re, subprocess
+
+          view = Path("SideStore/Views/Settings/Advanced/Anisette/AnisetteDataView.swift")
+          manager = Path("SideStore/Core/Anisette/AnisetteConfigManager.swift")
+          provider = manager.with_name("AnisetteProvider.swift")
+          for p, sha in [(view, "5b1375953092318f16ebe3ceba6266e5135c1300"),
+                         (manager, "161f608c43ec40b30f390a7e245c143796e5e2a0"),
+                         (provider, "bd628606d3808209159b29d5f3650118b9739401")]:
+              if subprocess.check_output(["git", "hash-object", str(p)], text=True).strip() != sha:
+                  raise SystemExit("Revisione inattesa per " + str(p))
+
+          def once(text, key, value):
+              if text.count(key) != 1:
+                  raise SystemExit("Punto di inserimento ambiguo " + key)
+              return text.replace(key, value, 1)
+
+          def replace_block(text, start, end, value):
+              a = text.index(start)
+              b = text.index(end, a + len(start))
+              return text[:a] + value + text[b:]
+
+          v = view.read_text()
+          m = manager.read_text()
+          model = m[m.index("public struct AnisetteConfig:"):m.index("public actor AnisetteConfigManager")]
+          # Conserva l'ordine degli alias riconosciuti dalla versione di partenza.
+          groups = [(name, json.loads(keys)) for keys, name in re.findall(
+              r'if let val = getValue\(forKeys: (\[.*?\])\) \{\s*(\w+) = val', v)]
+          if len(groups) != 9 or set(k for k, _ in groups) != set(re.findall(r"public var (\w+): String", model)):
+              raise SystemExit("Mappatura dei campi diversa da quella prevista")
+          lines = ['        ("' + k + '", ' + json.dumps(keys) + '),' for k, keys in groups]
+          engine = r'''// V2. Serve unicamente a confrontare dati locali e una risposta di client_info.
+          struct SSCacheAuditV2 {
+              static let groups: [(String, [String])] = [
+          @@groups@@
+              ]
+
+              // Riproduzione delle precedenze della schermata originale, solo per il confronto.
+              static func canonical(_ input: [String: String]) -> [String: String] {
+                  var result: [String: String] = [:]
+                  for (field, keys) in groups {
+                      for key in keys {
+                          if let value = input[key] {
+                              result[field] = value
+                              break
+                          }
+                      }
+                  }
+                  return result
+              }
+
+              static func safeEndpoint(_ server: String) -> URL? {
+                  guard let url = URL(string: server), url.scheme?.lowercased() == "https",
+                        let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
+                        url.query == nil, url.fragment == nil else { return nil }
+                  return url.appendingPathComponent("v3").appendingPathComponent("client_info")
+              }
+
+              struct Pending {
+                  let server: String
+                  let config: AnisetteConfig
+                  let previous: AnisetteConfig
+                  let snapshot: [String: String]
+
+                  func matches(_ current: String, _ remote: Bool, _ active: AnisetteConfig) -> Bool {
+                      return remote && current == server && previous == active
+                  }
+              }
+
+              struct Report {
+                  let status: String
+                  let pending: Pending?
+                  init(_ text: String, _ change: Pending? = nil) {
+                      status = "V2 · " + text
+                      pending = change
+                  }
+              }
+
+              static func compare(server: String, old: [String: String], fresh: [String: String],
+                                  active: AnisetteConfig) -> Report {
+                  var snapshot: [String: String] = [:]
+                  for (_, keys) in groups {
+                      let values = keys.compactMap { fresh[$0] }
+                      if Set(values).count > 1 { return Report("ALIAS IN CONFLITTO") }
+                      for key in keys {
+                          guard let value = fresh[key] else { continue }
+                          guard value.utf8.count <= 4096,
+                                value.rangeOfCharacter(from: .controlCharacters) == nil,
+                                !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                          else { return Report("CAMPO NON VALIDO") }
+                          snapshot[key] = value
+                      }
+                  }
+                  let now = canonical(snapshot)
+                  guard now["clientInfo"] != nil, now["userAgent"] != nil else {
+                      return Report("INCOMPLETA · Client Info \(now["clientInfo"] == nil ? "assente" : "OK") · User Agent \(now["userAgent"] == nil ? "assente" : "OK")")
+                  }
+                  guard let data = try? Foundation.JSONEncoder().encode(now),
+                        let config = try? Foundation.JSONDecoder().decode(AnisetteConfig.self, from: data),
+                        let saved = try? Foundation.JSONEncoder().encode(active),
+                        let stored = try? Foundation.JSONDecoder().decode([String: String].self, from: saved)
+                  else { return Report("FORMATO NON VALIDO") }
+
+                  // Il risultato della vecchia unione non viene mai applicato.
+                  let legacy = canonical(old.merging(snapshot) { _, latest in latest })
+                  let residues = legacy.keys.filter { now[$0] == nil }.count
+                  let conflicts = now.keys.filter { legacy[$0] != now[$0] }.count
+                  let different = groups.filter { stored[$0.0] != now[$0.0] }.count
+                  let extra = stored.keys.filter { now[$0] == nil }.count
+                  let matchingOld = legacy.keys.filter {
+                      legacy[$0] != now[$0] && stored[$0] == legacy[$0]
+                  }.count
+                  let report = "R\(residues) C\(conflicts) D\(different) E\(extra) A\(matchingOld)"
+                  let pending = Pending(server: server, config: config, previous: active, snapshot: snapshot)
+                  return Report(report, pending)
+              }
+          }
+          '''.replace("@@groups@@", "\n".join(lines))
+          methods = r'''    @Published var checkTextV2 = "Confronta le impostazioni salvate con il server selezionato. Nessun accesso Apple."
+              @Published var changeV2: SSCacheAuditV2.Pending?
+              @Published var readyV2 = false
+
+              func invalidateV2() {
+                  changeV2 = nil
+                  checkTextV2 = "Verifica di nuovo dopo la modifica."
+              }
+
+              func inspectV2() async {
+                  guard readyV2, !isLoading else { return }
+                  changeV2 = nil
+                  isLoading = true
+                  defer { isLoading = false }
+                  checkTextV2 = "Controllo in corso…"
+                  let ud = UserDefaults.standard
+                  let server = ud.menuAnisetteURL
+                  guard !ud.useOnDeviceAnisette, let endpoint = SSCacheAuditV2.safeEndpoint(server) else {
+                      checkTextV2 = "V2 · SERVER HTTPS NON DISPONIBILE"
+                      return
+                  }
+                  let options = URLSessionConfiguration.ephemeral
+                  options.httpCookieStorage = nil
+                  options.httpShouldSetCookies = false
+                  options.urlCredentialStorage = nil
+                  options.urlCache = nil
+                  options.timeoutIntervalForResource = 15
+                  let session = URLSession(configuration: options, delegate: SSNoRedirectV2(), delegateQueue: nil)
+                  defer { session.invalidateAndCancel() }
+                  var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                  request.setValue("application/json", forHTTPHeaderField: "Accept")
+                  do {
+                      let (bytes, response) = try await session.bytes(for: request)
+                      guard let http = response as? HTTPURLResponse, http.url == endpoint else {
+                          checkTextV2 = "V2 · RISPOSTA INATTESA"
+                          return
+                      }
+                      guard (200...299).contains(http.statusCode) else {
+                          checkTextV2 = "V2 · HTTP \(http.statusCode)"
+                          return
+                      }
+                      var data = Data()
+                      for try await byte in bytes {
+                          guard data.count < 65536 else {
+                              checkTextV2 = "V2 · RISPOSTA TROPPO GRANDE"
+                              return
+                          }
+                          data.append(byte)
+                      }
+                      guard let fresh = try? Foundation.JSONDecoder().decode([String: String].self, from: data) else {
+                          checkTextV2 = "V2 · FORMATO NON VALIDO"
+                          return
+                      }
+                      let manager = AnisetteConfigManager.shared
+                      let old = await manager.loadServerHeaders()
+                      let active = await manager.loadConfig()
+                      guard server == ud.menuAnisetteURL, !ud.useOnDeviceAnisette, !Task.isCancelled else {
+                          checkTextV2 = "V2 · VERIFICA DA RIPETERE"
+                          return
+                      }
+                      let report = SSCacheAuditV2.compare(server: server, old: old, fresh: fresh, active: active)
+                      changeV2 = report.pending
+                      checkTextV2 = report.status
+                  } catch {
+                      checkTextV2 = "V2 · ERRORE RETE \((error as NSError).code)"
+                  }
+              }
+
+              func commitV2() async {
+                  guard !isLoading, let change = changeV2 else { return }
+                  changeV2 = nil
+                  isLoading = true
+                  defer { isLoading = false }
+                  let saved = await AnisetteConfigManager.shared.applyVerifiedV2(change)
+                  if saved {
+                      await loadData()
+                      checkTextV2 = "V2 · SALVATO. Ripeti la verifica."
+                  } else {
+                      checkTextV2 = "V2 · SALVATAGGIO NON CONFERMATO. Riapri e verifica."
+                  }
+              }
+
+          '''
+          panel = r'''private final class SSNoRedirectV2: NSObject, URLSessionTaskDelegate {
+              func urlSession(_ session: URLSession, task: URLSessionTask,
+                              willPerformHTTPRedirection response: HTTPURLResponse,
+                              newRequest request: URLRequest,
+                              completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+                  completionHandler(nil)
+              }
+          }
+
+          private struct SSPanelV2: View {
+              @ObservedObject var model: AnisetteDataViewModel
+              @State private var confirm = false
+              @State private var copied = false
+
+              var body: some View {
+                  VStack(alignment: .leading, spacing: 12) {
+                      Text("Diagnosi V2").font(.headline)
+                      if UserDefaults.standard.useOnDeviceAnisette {
+                          Text("Modalità sul dispositivo attiva. Il controllo remoto è sospeso.")
+                      } else {
+                          if !UserDefaults.standard.disableAnisetteRotation {
+                              Text("Rotazione attiva. Durante il login il server può cambiare.").font(.footnote)
+                          }
+                          Text(URL(string: UserDefaults.standard.menuAnisetteURL)?.host ?? "Nessun server")
+                              .font(.subheadline)
+                          SwiftUI.Button {
+                              copied = false
+                              Task { await model.inspectV2() }
+                          } label: {
+                              Text("Verifica cache").bold().frame(maxWidth: .infinity, minHeight: 44)
+                                  .background(Color.white.opacity(0.17)).cornerRadius(10)
+                          }
+                          .disabled(!model.readyV2 || model.isLoading)
+                          Text(model.checkTextV2)
+                              .font(.system(.body, design: .monospaced))
+                              .fixedSize(horizontal: false, vertical: true)
+                              .accessibilityIdentifier("SSCacheAuditV2")
+                          #if !os(tvOS)
+                          if model.checkTextV2.hasPrefix("V2 · ") {
+                              SwiftUI.Button(copied ? "Esito copiato" : "Copia esito") {
+                                  UIPasteboard.general.setItems([["public.utf8-plain-text": model.checkTextV2]],
+                                                                options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
+                                  copied = true
+                              }
+                              .font(.subheadline.bold()).frame(minHeight: 40)
+                          }
+                          #endif
+                          if model.changeV2 != nil {
+                              Text("R = campi residui della vecchia cache\nC = valori nuovi oscurati dalla vecchia cache\nD = differenze tra dati salvati e server\nE = di cui campi solo locali\nA = differenze che coincidono con la vecchia cache")
+                                  .font(.footnote).fixedSize(horizontal: false, vertical: true)
+                              if let p = model.changeV2, p.config != p.previous {
+                                  SwiftUI.Button("Save as Overrides") { confirm = true }
+                                      .frame(minHeight: 42)
+                                      .disabled(model.isLoading)
+                                      .alert("Sostituire le impostazioni?", isPresented: $confirm) {
+                                          SwiftUI.Button("Annulla", role: .cancel) {}
+                                          SwiftUI.Button("Sostituisci", role: .destructive) {
+                                              copied = false
+                                              Task { await model.commitV2() }
+                                          }
+                                      } message: {
+                                          Text("Usa solo i dati della risposta appena ricevuta. I campi personalizzati assenti sul server e le modifiche non salvate verranno rimossi. Continua solo se riconosci il server e vuoi sostituire i valori.")
+                                      }
+                              } else {
+                                  Text("I dati salvati coincidono con il server. Nessuna modifica necessaria.")
+                                      .font(.footnote)
+                              }
+                          }
+                      }
+                  }
+                  .foregroundColor(.white)
+                  .padding(16)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .background(Color.settingsRowBackground)
+                  .cornerRadius(14)
+              }
+          }
+
+          '''
+          apply_code = r'''
+              // Unica operazione esplicita di sincronizzazione. Nessun aggiornamento al controllo.
+              func applyVerifiedV2(_ pending: SSCacheAuditV2.Pending) -> Bool {
+                  let ud = UserDefaults.standard
+                  guard pending.matches(ud.menuAnisetteURL, !ud.useOnDeviceAnisette, loadConfig()) else { return false }
+                  do {
+                      let encoder = Foundation.JSONEncoder()
+                      let next = try encoder.encode(pending.config)
+                      let cache = try encoder.encode(pending.snapshot)
+                      var previousCache: Data? = nil
+                      if FileManager.default.fileExists(atPath: serverHeadersFileURL.path) {
+                          previousCache = try Data(contentsOf: serverHeadersFileURL)
+                      }
+                      try cache.write(to: serverHeadersFileURL, options: .atomic)
+                      do {
+                          try next.write(to: configFileURL, options: .atomic)
+                      } catch {
+                          if let original = previousCache {
+                              try? original.write(to: serverHeadersFileURL, options: .atomic)
+                          } else {
+                              try? FileManager.default.removeItem(at: serverHeadersFileURL)
+                          }
+                          return false
+                      }
+                  } catch { return false }
+                  updatePreferencesV2(pending.config)
+                  return loadConfig() == pending.config && loadServerHeaders() == pending.snapshot
+              }
+          '''
+          tests = r'''typealias Audit = SSCacheAuditV2
+          let first = ["client_info": "Alpha", "user_agent": "A", "locale": "it_IT"]
+          let second = ["X-Mme-Client-Info": "Beta", "User-Agent": "B", "unknown": "ignored"]
+          let server = "https://a.example.invalid"
+          let active = AnisetteConfig(clientInfo: "Alpha", userAgent: "A", customLocale: "it_IT")
+          let synced = AnisetteConfig(clientInfo: "Beta", userAgent: "B")
+          let same = Audit.compare(server: server, old: first, fresh: first, active: active)
+          precondition(same.status == "V2 · R0 C0 D0 E0 A0")
+          let conflict = Audit.compare(server: server, old: first, fresh: second, active: active)
+          precondition(conflict.status == "V2 · R1 C2 D3 E1 A3")
+          guard let next = conflict.pending else { fatalError("Risposta valida rifiutata") }
+          precondition(next.config == synced && next.snapshot.count == 2 && next.snapshot["unknown"] == nil)
+          precondition(next.matches(server, true, active))
+          precondition(!next.matches("https://b.example.invalid", true, active))
+          precondition(!next.matches(server, false, active))
+          precondition(!next.matches(server, true, synced))
+          let clean = Audit.compare(server: server, old: next.snapshot, fresh: second, active: synced)
+          precondition(clean.status == "V2 · R0 C0 D0 E0 A0")
+          let manual = Audit.compare(server: server, old: [:], fresh: second, active: active)
+          precondition(manual.status == "V2 · R0 C0 D3 E1 A0")
+          let overlap = Audit.compare(server: server, old: first, fresh: ["client_info": "Beta", "user_agent": "B"], active: synced)
+          precondition(overlap.status == "V2 · R1 C0 D0 E0 A0")
+          let invalid: [[String: String]] = [[:], ["user_agent": "A"], ["client_info": "A"],
+              ["client_info": "", "user_agent": "B"],
+              ["client_info": "Alpha", "user_agent": "B\nsecond"],
+              ["client_info": "Alpha", "clientInfo": "Beta", "user_agent": "A"]]
+          for data in invalid {
+              precondition(Audit.compare(server: server, old: first, fresh: data, active: active).pending == nil)
+          }
+          for url in ["http://a.example.invalid", "https://x@y.example.invalid", "https://a.example.invalid/?k=v", "file:///test", ""] {
+              precondition(Audit.safeEndpoint(url) == nil)
+          }
+          precondition(Audit.safeEndpoint(server)?.absoluteString == server + "/v3/client_info")
+          print("Confronti V2 superati. Nessuna chiamata di rete nei test Swift.")
+          '''
+
+          v = once(v, "import SwiftUI\n", "import SwiftUI\nimport Foundation\n")
+          v = once(v, '    @Published var serverReturnedHeadersJSON: String = "{}"\n', "")
+          v = replace_block(v, "        let serverHeaders = await", "    func updateRawEditableJSON()",
+                            "        readyV2 = true\n    }\n\n")
+          v = replace_block(v, "    func fetchFreshFromServer()", "    func showToast(", methods)
+          for signature in ["save()", "saveRawJSON()", "reset()", "importJSON(url: URL)"]:
+              anchor = "    func " + signature + " async {\n"
+              v = once(v, anchor, anchor + "        invalidateV2()\n")
+          v = replace_block(v, "    @State private var showingServerHeaders", "    @State private var exportURL", "")
+          v = replace_block(v, "                // SECTION: REMOTE SERVER SYNC", "                // SECTION: ACTIONS", "")
+          v = once(v, "struct AnisetteDataView: View {", panel + "struct AnisetteDataView: View {")
+          v = once(v, '                Picker("View Mode"', '                SSPanelV2(model: viewModel)\n                Picker("View Mode"')
+          v = once(v, '        .navigationTitle("Client Config")', '        .disabled(viewModel.isLoading)\n        .navigationTitle("Client Config")')
+
+          m = replace_block(m, "        var existing = loadServerHeaders()", "        let encoder =", "")
+          m = once(m, "encoder.encode(existing)", "encoder.encode(headers)")
+          key = "        let ud = UserDefaults.standard\n        ud.customAnisetteClientInfo   = config.clientInfo"
+          m = once(m, key, "        updatePreferencesV2(config)\n    }\n" + apply_code +
+                   "\n    private func updatePreferencesV2(_ config: AnisetteConfig) {\n" + key)
+          m += "\n" + engine
+          if any(key in v for key in ["serverReturnedHeadersJSON", "loadServerHeadersIntoOverrides", "showingServerHeaders", "isCopiedServer"]):
+              raise SystemExit("Riferimento obsoleto nel pannello")
+          view.write_text(v)
+          manager.write_text(m)
+          Path("../V2Checks.swift").write_text("import Foundation\n" + model + engine + "\n" + tests)
+          PY
+          git diff --check
+          git diff --stat
+          test "$(git diff --name-only | wc -l | tr -d ' ')" = 2
+          git diff -- SideStore/Core/Anisette/AnisetteConfigManager.swift \
+            SideStore/Views/Settings/Advanced/Anisette/AnisetteDataView.swift > ../Diagnosi-V2.diff
+          test -s ../Diagnosi-V2.diff
+
+      - name: Test Swift locali con due server simulati
+        working-directory: ss
+        run: |
+          set -euo pipefail
+          xcrun --sdk macosx swiftc -parse SideStore/Core/Anisette/AnisetteConfigManager.swift \
+            SideStore/Views/Settings/Advanced/Anisette/AnisetteDataView.swift
+          xcrun --sdk macosx swiftc ../V2Checks.swift -o ../V2Checks
+          ../V2Checks
+
+      - name: Controlla la revisione e tutti i file di SideSign PR 15
+        working-directory: ss/Dependencies/SideSign
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SIGN_BASE"
+          upstream=https://github.com/SideStore/SideSign.git
+          git fetch --no-tags --depth=2 "$upstream" "$SIGN_FIX" ||
+            git fetch --no-tags --depth=2 "$upstream" refs/pull/15/head
+          test "$(git rev-parse FETCH_HEAD)" = "$SIGN_FIX"
+          test "$(git show -s --format=%P FETCH_HEAD)" = "$SIGN_BASE"
+          git diff --check "$SIGN_BASE" "$SIGN_FIX"
+          python3 - <<'PY'
+          import os, subprocess
+          expected = {
+            "Sources/Constants.swift": "d7d59d885348e53263b7e3bb05a35867da80cd43",
+            "Sources/DeveloperPortal/Authentication.swift": "5ea026a96ad6dd8ab3ffbcdb87179eb9df9bec0f",
+            "Sources/SideSignHeaders.swift": "c1dea813c20f1ee313cbf396c113976491c42cd2",
+            "Tests/SideSignTests/GrandSlamHeadersTests.swift": "adecfb645224501c8d32f566cd3f7e090a73263a",
+            "Tests/SideSignTests/SideSignTests.swift": "969d109f1e69f4ad4a8412d24dd15ac214155932"
+          }
+          base, target = os.environ["SIGN_BASE"], os.environ["SIGN_FIX"]
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+          changes = git("diff", "--no-renames", "--name-only", base, target).splitlines()
+          if sorted(changes) != sorted(expected):
+              raise SystemExit("Elenco dei file della PR diverso dal previsto")
+          for path, digest in expected.items():
+              if git("ls-tree", target, "--", path) != "100644 blob " + digest + "\t" + path:
+                  raise SystemExit("Revisione inattesa in " + path)
+          PY
+          git diff --stat "$SIGN_BASE" "$SIGN_FIX"
+          git checkout --detach "$SIGN_FIX"
+          git diff --exit-code HEAD
+          git diff "$SIGN_BASE" "$SIGN_FIX" > ../../../SideSign-PR15.diff
+          test -s ../../../SideSign-PR15.diff
+
+      - name: Test Swift della PR con dati fittizi e senza accesso Apple
+        working-directory: ss/Dependencies/SideSign
+        run: |
+          set -euo pipefail
+          xcrun --sdk macosx swift test --filter GrandSlamHeadersTests 2>&1 | tee "$RUNNER_TEMP/ss-pr15-tests.log"
+          grep -Eq 'Test run with [4-9][0-9]* tests? .*passed|Test run with [4-9][0-9]* tests? passed' "$RUNNER_TEMP/ss-pr15-tests.log" || {
+            echo "::error::Impossibile confermare i quattro test specifici della PR."
+            exit 1
+          }
+          git diff --exit-code HEAD -- Sources/ Tests/
+
+      - name: Prepara gli strumenti di compilazione
+        run: |
+          set -euo pipefail
+          command -v ldid >/dev/null || brew install ldid
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+            https://github.com/LiveContainer/dylibify/releases/download/1.0/dylibify -o lc/dylibify
+          echo "$DYLIB_SHA256  lc/dylibify" | shasum -a 256 -c -
+          chmod +x lc/dylibify
+          df -h .
+
+      - name: Compila SideStore dal sorgente modificato
+        working-directory: ss
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs
+          # Replica la fase build della CI del progetto, senza pubblicare i log.
+          rm -rf AltStore/Resources/Icons.xcassets/Modern/*
+          python3 scripts/ci/workflow.py set-marketing-version '0.7.0-20261206.542+pr15v3'
+          NSUnbufferedIO=YES make -B build
+          app=SideStore.xcarchive/Products/Applications/SideStore.app
+          test -s "$app/SideStore"
+          if ! test -s "$app/SideBackup.ipa"; then
+            test -s build/SideBackup.ipa
+            cp build/SideBackup.ipa "$app/SideBackup.ipa"
+          fi
+          test "$(git -C Dependencies/SideSign rev-parse HEAD)" = "$SIGN_FIX"
+          git -C Dependencies/SideSign diff --exit-code HEAD -- Sources/ Tests/
+          make fakesign
+          make ipa
+          unzip -tq SideStore.ipa
+
+      - name: Compila LiveContainer
+        working-directory: lc
+        run: |
+          set -euo pipefail
+          xcodebuild archive -archivePath "$PWD/archive.xcarchive" \
+            -project LiveContainer.xcodeproj -scheme LiveContainer \
+            -sdk iphoneos -arch arm64 -configuration Release -quiet
+          test -s archive.xcarchive/Products/Applications/LiveContainer.app/LiveContainer
+
+      - name: Integra il nuovo SideStore nel pacchetto di LiveContainer
+        working-directory: lc
+        run: |
+          set -euo pipefail
+          # Riprende la procedura del progetto senza scaricare il SideStore di serie.
+          # I metadati vengono inseriti con plistlib, senza indici fissi.
+          mkdir -p staging out
+          unzip -qo ../ss/SideStore.ipa -d staging
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib, shutil, subprocess
+          apps = Path("archive.xcarchive/Products/Applications")
+          host = Path("Payload/LiveContainer.app")
+          ss = host / "Frameworks/SideStoreApp.framework"
+          widget = host / "PlugIns/LiveWidgetExtension.appex"
+          def load(p):
+              return plistlib.loads(p.read_bytes())
+          def save(p, data):
+              p.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY, sort_keys=False))
+          def check(cond, msg):
+              if not cond:
+                  raise SystemExit(msg)
+          host.parent.mkdir()
+          shutil.move(str(apps / host.name), str(host))
+          check((host / "Frameworks/SideStoreSupport.framework").is_dir(), "SideStoreSupport assente")
+          check(not ss.exists(), "SideStore già presente")
+          shutil.move("staging/Payload/SideStore.app", str(ss))
+          ss_info = load(ss / "Info.plist")
+          check("pr15v3" in ss_info["CFBundleShortVersionString"], "La build non è quella di test")
+          check(ss_info["CFBundleIdentifier"] == "com.SideStore.SideStore", "Identificatore SideStore inatteso")
+          info = load(host / "Info.plist")
+          check(info["CFBundleIdentifier"] == "com.kdt.livecontainer", "Bundle ID diverso da quello atteso")
+          info["ALTAppGroups"] = ["group.com.SideStore.SideStore"]
+          for suffix, scheme in [("sidestoreurlscheme","sidestore"), ("sidestorebackupurlscheme","sidestore-com.kdt.livecontainer")]:
+              types = info.setdefault("CFBundleURLTypes", [])
+              if not any(scheme in t.get("CFBundleURLSchemes", []) for t in types):
+                  types.append(dict(CFBundleURLName="com.kdt.livecontainer."+suffix, CFBundleURLSchemes=[scheme]))
+          for key in ("INIntentsSupported", "NSUserActivityTypes"):
+              info[key] = list(dict.fromkeys(info.get(key, []) + ["RefreshAllIntent", "ViewAppIntent"]))
+          save(host / "Info.plist", info)
+          root = host / "Settings.bundle/Root.plist"
+          cfg = load(root)
+          prefs = cfg["PreferenceSpecifiers"]
+          if not any(v.get("Key") == "LCOpenSideStore" for v in prefs):
+              prefs.append(dict(Type="PSToggleSwitchSpecifier", Title="Open SideStore",
+                                Key="LCOpenSideStore", DefaultValue=False))
+          save(root, cfg)
+          original = ss / "SideStore"
+          converted = ss / "SideStore.dylib"
+          subprocess.run(["./dylibify", str(original), str(converted)], check=True)
+          check(converted.stat().st_size > 0, "Conversione di SideStore non riuscita")
+          converted.replace(original)
+          original.chmod(0o755)
+          subprocess.run(["ldid", "-S", str(original)], check=True)
+          shutil.copy2(".github/sidelc/LCAppInfo.plist", ss)
+          for name in ("Intents.intentdefinition", "ViewApp.intentdefinition"):
+              shutil.copy2(ss / name, host / name)
+          meta = host / "Metadata.appintents"
+          if meta.is_dir():
+              shutil.rmtree(meta)
+          shutil.copytree(ss / "Metadata.appintents", meta)
+          actions = meta / "extract.actionsdata"
+          actions.write_bytes(actions.read_bytes().replace(b"9SideStore20RefreshAllAppsIntentV", b"16SideStoreSupport20RefreshAllAppsIntentV").replace(b"9SideStore26RefreshAllAppsWidgetIntentV", b"16SideStoreSupport26RefreshAllAppsWidgetIntentV"))
+          widget.parent.mkdir(exist_ok=True)
+          check(not widget.exists(), "Widget già presente")
+          shutil.move(str(ss / "PlugIns/AltWidgetExtension.appex"), str(widget))
+          winfo = load(widget / "Info.plist")
+          winfo.update(CFBundleIdentifier="com.kdt.livecontainer.LiveWidget", CFBundleExecutable="LiveWidgetExtension")
+          save(widget / "Info.plist", winfo)
+          wbin = widget / "LiveWidgetExtension"
+          (widget / "AltWidgetExtension").rename(wbin)
+          for path in list(host.rglob("_CodeSignature")):
+              if path.is_dir() and not path.is_symlink():
+                  shutil.rmtree(path)
+          subprocess.run(["ldid","-S.github/sidelc/LiveWidgetExtension_adhoc.xml",str(wbin)],check=True)
+          PY
+          zip -qr 'out/LiveContainer+SideStore-V3-PR15.ipa' Payload -x '*/._*' '*/.DS_Store' '__MACOSX/*'
+
+      - name: Controlla contenuto e versione delle app
+        working-directory: lc/out
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          from pathlib import Path
+          import plistlib, struct
+          ipa = Path("LiveContainer+SideStore-V3-PR15.ipa")
+          h = "Payload/LiveContainer.app/"
+          s = h + "Frameworks/SideStoreApp.framework/"
+          w = h + "PlugIns/LiveWidgetExtension.appex/"
+          with ZipFile(ipa) as z:
+              if z.testzip() is not None:
+                  raise SystemExit("IPA danneggiata")
+              for item in (h+"Metadata.appintents/extract.actionsdata",s+"SideBackup.ipa",
+                           s+"LCAppInfo.plist",w+"LiveWidgetExtension",h+"LiveContainer"):
+                  if z.getinfo(item).file_size == 0:
+                      raise SystemExit("File vuoto: "+item)
+              if any(n.startswith(h+"Metadata.appintents/Metadata.appintents/") for n in z.namelist()):
+                  raise SystemExit("Metadati duplicati")
+              for folder, version in ((h,"3.8.16"),(s,"0.7.0-20261206.542+pr15v3")):
+                  config = plistlib.loads(z.read(folder+"Info.plist"))
+                  if config["CFBundleShortVersionString"] != version:
+                      raise SystemExit("Versione inattesa per "+folder)
+              # Mach-O arm64, filetype MH_DYLIB dopo la conversione ufficiale.
+              with z.open(s+"SideStore") as binary:
+                  magic, cpu, subtype, kind = struct.unpack("<IIII", binary.read(16))
+                  if (magic, cpu, kind) != (0xfeedfacf, 0x0100000c, 6):
+                      raise SystemExit("Il modulo SideStore non è una libreria arm64")
+              payload = z.read(s+"SideStore")
+              for expected in [b"X-Apple-I-Client-Bundle-Id", b"X-Apple-Client-App-Name"]:
+                  if expected not in payload:
+                      raise SystemExit("Nel modulo mancano i riferimenti attesi per la PR 15")
+              for folder, identifier in ((h,"com.kdt.livecontainer"),(s,"com.SideStore.SideStore")):
+                  if plistlib.loads(z.read(folder+"Info.plist"))["CFBundleIdentifier"] != identifier:
+                      raise SystemExit("Identificatore inatteso per "+folder)
+          PY
+          cp ../../SideSign-PR15.diff .
+          cp ../../Diagnosi-V2.diff .
+          cp ../../V2Checks.swift .
+          shasum -a 256 'LiveContainer+SideStore-V3-PR15.ipa' | tee SHA256.txt
+          printf 'LiveContainer %s\nSideStore %s\nSideSign %s\n' "$LC_REF" "$SS_REF" "$SIGN_FIX" > revisioni.txt
+          echo "V3 (+pr15v3) con pannello diagnostico V2 e PR 15 di SideSign" >> revisioni.txt
+          echo "https://github.com/SideStore/SideSign/pull/15" >> revisioni.txt
+          printf '%s\n' '## SideStore V3 (+pr15v3)' 'Compilazione e test locali completati.' \
+            'La prova usa dati fittizi. Il login Apple resta da verificare su dispositivo.' \
+            'Il pacchetto sperimentale contiene i due diff e la lista delle revisioni.' >> "$GITHUB_STEP_SUMMARY"
+          cat SHA256.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Conserva il pacchetto di prova per tre giorni
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: LiveContainer-SideStore-V3-PR15
+          path: lc/out/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
